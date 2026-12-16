@@ -26,7 +26,8 @@ MAKEFUN_OUTPUT_DIR=/output python3 -P -s main.py
 # writes /output/entry.png — exactly 1024x1024, well under 1 MiB
 ```
 
-`main.py` draws the whole scene from scratch with Pillow — room, sofa,
+`main.py` draws the whole scene from scratch with a small stdlib-only
+rasterizer (no third-party packages) — room, sofa,
 burst cushion, dog, and every puff of stuffing — at 2x resolution, then
 downscales to 1024x1024 so the outlines stay smooth. It is deterministic:
 the same program always writes the same picture. The composition is built

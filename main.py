@@ -6,16 +6,17 @@ oath of innocence, wearing a halo and a moustache made of cushion stuffing,
 while the exploded cushion behind it is still erupting fluff.  No text:
 the denial has to read at thumbnail size.
 
-Rendered with Pillow at 2x and downscaled to exactly 1024x1024 so the
-outlines stay smooth.  Writes entry.png into $MAKEFUN_OUTPUT_DIR
-(default /output), which is where the grader looks for it.
+Rendered by a small stdlib-only rasterizer (no third-party packages: the
+grading image is a bare Python) at 2x and downscaled to exactly
+1024x1024 so the outlines stay smooth.  Writes entry.png into
+$MAKEFUN_OUTPUT_DIR (default /output), where the grader looks for it.
 """
 
 import math
 import os
 import random
-
-from PIL import Image, ImageDraw
+import struct
+import zlib
 
 S = 2  # supersampling factor; final image is 1024x1024
 W = 1024 * S
@@ -56,31 +57,103 @@ def pts(coords):
 
 
 class Canvas:
+    """A tiny RGB rasterizer over a bytearray, coordinates in 1024-space."""
+
     def __init__(self):
-        self.img = Image.new("RGB", (W, W), WALL)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        self.px = bytearray(bytes(WALL) * (W * W))
+
+    # -- low-level spans ---------------------------------------------------
+    def span(self, y, x0, x1, color):
+        if y < 0 or y >= W:
+            return
+        x0 = max(0, int(x0))
+        x1 = min(W - 1, int(x1))
+        if x1 < x0:
+            return
+        i = (y * W + x0) * 3
+        self.px[i:i + (x1 - x0 + 1) * 3] = bytes(color) * (x1 - x0 + 1)
+
+    def rect(self, x0, y0, x1, y1, color):
+        for y in range(int(sc(y0)), int(sc(y1))):
+            self.span(y, sc(x0), sc(x1), color)
+
+    def fill_ellipse(self, cx, cy, rx, ry, color):
+        cx, cy, rx, ry = sc(cx), sc(cy), sc(rx), sc(ry)
+        for y in range(int(cy - ry), int(cy + ry) + 1):
+            t = (y - cy) / ry
+            if abs(t) > 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self.span(y, cx - dx, cx + dx, color)
 
     # -- primitives ------------------------------------------------------
     def ellipse(self, x0, y0, x1, y1, fill, outline=INK, width=5):
-        self.d.ellipse(box(x0, y0, x1, y1), fill=fill,
-                       outline=outline, width=sc(width) if outline else 1)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        if outline:
+            self.fill_ellipse(cx, cy, rx, ry, outline)
+            self.fill_ellipse(cx, cy, max(1, rx - width),
+                              max(1, ry - width), fill)
+        else:
+            self.fill_ellipse(cx, cy, rx, ry, fill)
+
+    def _fill_rrect(self, x0, y0, x1, y1, r, color):
+        x0, y0, x1, y1, r = sc(x0), sc(y0), sc(x1), sc(y1), sc(r)
+        for y in range(int(y0), int(y1) + 1):
+            if y < y0 + r:
+                dy = y0 + r - y
+            elif y > y1 - r:
+                dy = y - (y1 - r)
+            else:
+                dy = 0
+            inset = r - math.sqrt(max(0.0, r * r - dy * dy)) if dy else 0
+            self.span(y, x0 + inset, x1 - inset, color)
 
     def rrect(self, x0, y0, x1, y1, r, fill, outline=INK, width=5):
-        self.d.rounded_rectangle(box(x0, y0, x1, y1), radius=sc(r), fill=fill,
-                                 outline=outline,
-                                 width=sc(width) if outline else 1)
+        if outline:
+            self._fill_rrect(x0, y0, x1, y1, r, outline)
+            self._fill_rrect(x0 + width, y0 + width, x1 - width, y1 - width,
+                             max(1, r - width), fill)
+        else:
+            self._fill_rrect(x0, y0, x1, y1, r, fill)
 
     def poly(self, coords, fill, outline=INK, width=5):
-        self.d.polygon(pts(coords), fill=fill)
+        p = pts(coords)
+        ys = [q[1] for q in p]
+        for y in range(int(min(ys)), int(max(ys)) + 1):
+            nodes = []
+            for i in range(len(p)):
+                xa, ya = p[i]
+                xb, yb = p[(i + 1) % len(p)]
+                if (ya <= y < yb) or (yb <= y < ya):
+                    nodes.append(xa + (y - ya) * (xb - xa) / (yb - ya))
+            nodes.sort()
+            for i in range(0, len(nodes) - 1, 2):
+                self.span(y, nodes[i], nodes[i + 1], fill)
         if outline:
-            self.d.line(pts(coords + [coords[0]]), fill=outline,
-                        width=sc(width), joint="curve")
+            self.line(coords + [coords[0]], fill=outline, width=width)
 
     def line(self, coords, fill=INK, width=5):
-        self.d.line(pts(coords), fill=fill, width=sc(width), joint="curve")
+        r = width / 2
+        for (xa, ya), (xb, yb) in zip(coords, coords[1:]):
+            dist = math.hypot(xb - xa, yb - ya)
+            steps = max(1, int(dist / max(1.0, r * 0.6)))
+            for i in range(steps + 1):
+                t = i / steps
+                self.fill_ellipse(xa + (xb - xa) * t, ya + (yb - ya) * t,
+                                  r, r, fill)
 
     def arc(self, x0, y0, x1, y1, start, end, fill=INK, width=5):
-        self.d.arc(box(x0, y0, x1, y1), start, end, fill=fill, width=sc(width))
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        rx, ry = (x1 - x0) / 2, (y1 - y0) / 2
+        if end < start:
+            end += 360
+        steps = max(8, int((end - start) / 3))
+        r = width / 2
+        for i in range(steps + 1):
+            a = math.radians(start + (end - start) * i / steps)
+            self.fill_ellipse(cx + rx * math.cos(a), cy + ry * math.sin(a),
+                              r, r, fill)
 
     def limb(self, coords, width, fill):
         """A thick outlined limb: dark pass underneath, colour pass on top."""
@@ -94,16 +167,41 @@ class Canvas:
             self.ellipse(x - r, y - r, x + r, y + r, fill, outline=None)
 
     def rotated_ellipse(self, cx, cy, rx, ry, angle, fill, outline=INK, width=5):
-        pad = int(max(rx, ry) * S) + sc(12)
-        layer = Image.new("RGBA", (pad * 2, pad * 2), (0, 0, 0, 0))
-        ld = ImageDraw.Draw(layer)
-        ld.ellipse([pad - sc(rx), pad - sc(ry), pad + sc(rx), pad + sc(ry)],
-                   fill=fill + (255,),
-                   outline=(outline + (255,)) if outline else None,
-                   width=sc(width) if outline else 1)
-        layer = layer.rotate(angle, resample=Image.BICUBIC, expand=False)
-        self.img.paste(layer, (sc(cx) - pad, sc(cy) - pad), layer)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        # PIL-style angle (counter-clockwise); scan the bounding box and
+        # test each pixel in the ellipse's own frame, row spans at a time.
+        a = math.radians(-angle)
+        ca, sa = math.cos(a), math.sin(a)
+        bound = math.hypot(rx, ry)
+        for row in range(int(sc(cy - bound)), int(sc(cy + bound)) + 1):
+            yy = row / S
+            dy = yy - cy
+            run_start = None
+            for xx in range(int(cx - bound), int(cx + bound) + 1):
+                dx = xx - cx
+                u = (dx * ca + dy * sa) / rx
+                v = (-dx * sa + dy * ca) / ry
+                q = u * u + v * v
+                inside = q <= 1.0
+                if inside and run_start is None:
+                    run_start = (xx, q)
+                if run_start is not None and (not inside or xx == int(cx + bound)):
+                    x_end = xx - 1 if not inside else xx
+                    # outline ring: pixels near q=1 get the outline colour;
+                    # approximate by re-testing the run's edge pixels
+                    self.span(row, sc(run_start[0]), sc(x_end), fill)
+                    if outline:
+                        edge = max(1, int(width * 0.9))
+                        self.span(row, sc(run_start[0]),
+                                  sc(run_start[0] + edge - 1), outline)
+                        self.span(row, sc(x_end - edge + 1), sc(x_end),
+                                  outline)
+                    run_start = None
+        if outline:
+            # cap the top and bottom of the ring the row pass leaves thin
+            for sgn in (-1, 1):
+                ex = cx - sgn * ry * sa
+                ey = cy + sgn * ry * ca
+                self.fill_ellipse(ex, ey, width * 0.7, width * 0.7, outline)
 
     def puff(self, cx, cy, r, seed=0):
         """One cloud of cushion stuffing: overlapping lobes, soft outline."""
@@ -131,15 +229,14 @@ class Canvas:
 
 
 def draw_room(c):
-    d = c.d
-    d.rectangle(box(0, 0, 1024, 712), fill=WALL)
+    c.rect(0, 0, 1024, 712, WALL)
     # subtle wall panels
     for x in (330, 700):
         c.rrect(x, 60, x + 170, 300, 10, (242, 224, 188), outline=None)
-    d.rectangle(box(0, 688, 1024, 716), fill=WALL_SHADE)  # skirting
+    c.rect(0, 688, 1024, 716, WALL_SHADE)  # skirting
     c.line([(0, 688), (1024, 688)], fill=INK, width=4)
     # floorboards in shallow perspective
-    d.rectangle(box(0, 716, 1024, 1024), fill=FLOOR)
+    c.rect(0, 716, 1024, 1024, FLOOR)
     for i, y in enumerate((760, 820, 895, 985)):
         c.line([(0, y), (1024, y)], fill=FLOOR_DARK, width=4)
     for x in (-200, 60, 320, 580, 840, 1100):
@@ -291,8 +388,8 @@ def draw_dog(c):
     c.arc(448, 440, 518, 500, 20, 120, width=6)
     c.arc(506, 440, 584, 494, 55, 155, width=6)
     # blush of pure innocence
-    c.ellipse(386, 440, 448, 478, BLUSH + (110,), outline=None)
-    c.ellipse(578, 440, 640, 478, BLUSH + (110,), outline=None)
+    c.ellipse(386, 440, 448, 478, (242, 175, 135), outline=None)
+    c.ellipse(578, 440, 640, 478, (242, 175, 135), outline=None)
 
     # eyes: half-lidded, pupils slid hard away from the exploded cushion
     for cx in (442, 582):
@@ -351,6 +448,44 @@ def draw_fluff_field(c):
                   outline=FLUFF_SHADE, width=2)
 
 
+def downscale(px):
+    """2x box downscale of the 2048x2048 RGB buffer to 1024x1024."""
+    out = bytearray(1024 * 1024 * 3)
+    stride = W * 3
+    for y in range(1024):
+        r0 = (2 * y) * stride
+        r1 = r0 + stride
+        o = y * 1024 * 3
+        for x in range(1024):
+            i = r0 + x * 6
+            j = r1 + x * 6
+            out[o] = (px[i] + px[i + 3] + px[j] + px[j + 3]) >> 2
+            out[o + 1] = (px[i + 1] + px[i + 4] + px[j + 1] + px[j + 4]) >> 2
+            out[o + 2] = (px[i + 2] + px[i + 5] + px[j + 2] + px[j + 5]) >> 2
+            o += 3
+    return bytes(out)
+
+
+def write_png(path, rgb, size=1024):
+    """Minimal PNG writer: 8-bit RGB, one IDAT, filter 0 per row."""
+    raw = bytearray()
+    row = size * 3
+    for y in range(size):
+        raw.append(0)
+        raw += rgb[y * row:(y + 1) * row]
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
+
+
 def main():
     c = Canvas()
     draw_room(c)
@@ -359,10 +494,9 @@ def main():
     draw_explosion(c)
     draw_dog(c)
     draw_fluff_field(c)
-    img = c.img.resize((1024, 1024), Image.LANCZOS)
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
-    img.save(os.path.join(out_dir, "entry.png"), optimize=True)
+    write_png(os.path.join(out_dir, "entry.png"), downscale(c.px))
 
 
 if __name__ == "__main__":
